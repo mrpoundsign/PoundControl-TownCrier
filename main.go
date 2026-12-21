@@ -200,6 +200,10 @@ var (
 	gSettings        globalSettings
 	gHydrated        bool
 	timerArmed       bool
+	currentPollMs    uint32
+	offlineFailures  int
+	onlinePollTicks  uint64
+	catalogSynced    bool
 	lastOnline       bool
 	lastStateRef     = &statusResponse{}
 )
@@ -368,14 +372,29 @@ func doHTTP(method, path string, body any, gs globalSettings) (httpResponse, err
 	return out, nil
 }
 
-func armPollTimerLocked() {
-	if timerArmed {
+func syncPollTimerLocked(desiredMs uint32) {
+	if timerArmed && currentPollMs == desiredMs {
 		return
 	}
 	timerArmed = true
+	currentPollMs = desiredMs
 	id := []byte("poll-state")
 	ip, il := bytesPtrLen(id)
-	pcSetTimer(ip, il, 0, 0, 500)
+	pcSetTimer(ip, il, 0, 0, desiredMs)
+}
+
+func hasDynamicSlotLocked() bool {
+	for _, s := range slots {
+		if s == nil {
+			continue
+		}
+		if s.Action == actBotAction || s.Action == actDynamic ||
+			strings.HasPrefix(s.Action, dynPluginPrefix) ||
+			strings.HasPrefix(s.Action, dynBotPrefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func svgDataURI(svg string) string {
@@ -1017,9 +1036,9 @@ func pcManifest() uint64 {
 func pcOnStart() int32 {
 	gs := hydrateGlobalSettings(false)
 	mu.Lock()
-	armPollTimerLocked()
+	syncPollTimerLocked(pollIntervalActiveMs)
 	mu.Unlock()
-	pollAndSync(gs)
+	pollAndSync(gs, true)
 	return 0
 }
 
@@ -1047,7 +1066,7 @@ func pcHandleEvent(ptr, length uint32) int32 {
 		}
 		slots[ev.Context] = inst
 		delete(lastSlotPatch, ev.Context)
-		armPollTimerLocked()
+		syncPollTimerLocked(nextPollIntervalMs(lastOnline, offlineFailures, len(slots)))
 		online := lastOnline
 		st := lastStateRef
 		targetPtr := resolveSlotTargetLocked(inst)
@@ -1059,6 +1078,7 @@ func pcHandleEvent(ptr, length uint32) int32 {
 		mu.Lock()
 		delete(slots, ev.Context)
 		delete(lastSlotPatch, ev.Context)
+		syncPollTimerLocked(nextPollIntervalMs(lastOnline, offlineFailures, len(slots)))
 		mu.Unlock()
 		return 0
 
@@ -1135,7 +1155,7 @@ func handleDialRotate(ev actionEvent, gs globalSettings) int32 {
 		hostLog(fmt.Sprintf("Dial rotate %s failed: err=%v status=%d", ev.Action, err, resp.Status))
 		return -3
 	}
-	pollAndSync(gs)
+	pollAndSync(gs, false)
 	return 0
 }
 
@@ -1262,7 +1282,7 @@ func handlePress(ev actionEvent, gs globalSettings) int32 {
 		if target.Kind == "bot" {
 			updateVisualPatch(ev.Context, map[string]any{"flash": "ok"})
 		}
-		pollAndSync(gs)
+		pollAndSync(gs, false)
 		return 0
 	}
 
@@ -1274,7 +1294,7 @@ func handlePress(ev actionEvent, gs globalSettings) int32 {
 			return -6
 		}
 		updateVisualPatch(ev.Context, map[string]any{"flash": "ok"})
-		pollAndSync(gs)
+		pollAndSync(gs, false)
 		return 0
 	}
 
@@ -1380,7 +1400,7 @@ func handlePress(ev actionEvent, gs globalSettings) int32 {
 	}
 	if ev.Action == actBotAction {
 		updateVisualPatch(ev.Context, map[string]any{"flash": "ok"})
-		pollAndSync(gs)
+		pollAndSync(gs, false)
 		return 0
 	}
 	if ev.Action == actDynamic {
@@ -1410,7 +1430,7 @@ func applyStatusAndRefresh(body string, gs globalSettings) {
 		}
 		return
 	}
-	pollAndSync(gs)
+	pollAndSync(gs, false)
 }
 
 func hashString64(s string) string {
@@ -1578,7 +1598,7 @@ func buildDynamicCatalogEntries(cat actionCatalog) ([]map[string]any, map[string
 	return allActions, targets, strings.Join(sigParts, ";"), botByID, botByName, botOpts, strings.Join(optSigParts, ";")
 }
 
-func pollAndSync(gs globalSettings) (actionCatalog, bool) {
+func pollAndSync(gs globalSettings, forceActions bool) (actionCatalog, bool) {
 	pollMu.Lock()
 	defer pollMu.Unlock()
 
@@ -1597,21 +1617,34 @@ func pollAndSync(gs globalSettings) (actionCatalog, bool) {
 		}
 	}
 
-	if aResp, err := doHTTP("GET", "/api/actions", nil, gs); err == nil && aResp.Status >= 200 && aResp.Status < 300 {
-		if json.Unmarshal([]byte(aResp.Body), &cat) == nil {
-			hasCat = true
-			online = true
-		}
-	}
-
 	var (
+		wantActions     bool
 		registerPayload []byte
 		botOptsToPush   []selectOption
 		pushOpts        bool
 	)
+	if online {
+		mu.Lock()
+		nextTick := onlinePollTicks + 1
+		onlinePollTicks = nextTick
+		hasDyn := hasDynamicSlotLocked()
+		synced := catalogSynced
+		mu.Unlock()
+		wantActions = forceActions || shouldPollActions(true, hasDyn, nextTick, synced)
+	}
+
+	if wantActions {
+		if aResp, err := doHTTP("GET", "/api/actions", nil, gs); err == nil && aResp.Status >= 200 && aResp.Status < 300 {
+			if json.Unmarshal([]byte(aResp.Body), &cat) == nil {
+				hasCat = true
+			}
+		}
+	}
+
 	if hasCat {
 		allActions, newTargets, sig, newBotID, newBotName, botOpts, botOptsSig := buildDynamicCatalogEntries(cat)
 		mu.Lock()
+		catalogSynced = true
 		changed := sig != lastActionSig
 		if changed {
 			lastActionSig = sig
@@ -1643,9 +1676,17 @@ func pollAndSync(gs globalSettings) (actionCatalog, bool) {
 
 	mu.Lock()
 	lastOnline = online
-	if st != nil {
-		lastStateRef = st
+	if online {
+		offlineFailures = 0
+		if st != nil {
+			lastStateRef = st
+		}
+	} else {
+		offlineFailures++
+		onlinePollTicks = 0
+		catalogSynced = false
 	}
+	syncPollTimerLocked(nextPollIntervalMs(online, offlineFailures, len(slots)))
 	curState := lastStateRef
 	list := make([]*slotInstance, 0, len(slots))
 	for _, s := range slots {
@@ -1665,7 +1706,7 @@ func pollAndSync(gs globalSettings) (actionCatalog, bool) {
 //go:wasmexport pc_on_timer
 func pcOnTimer(_, _ uint32) int32 {
 	gs := hydrateGlobalSettings(false)
-	pollAndSync(gs)
+	pollAndSync(gs, false)
 	return 0
 }
 
@@ -1677,11 +1718,13 @@ func pcOnGlobalSettings(ptr, length uint32) int32 {
 	}
 	var m map[string]any
 	if json.Unmarshal(raw, &m) == nil {
+		gs := parseGlobalMap(m)
 		mu.Lock()
-		gSettings = parseGlobalMap(m)
+		gSettings = gs
 		gHydrated = true
+		offlineFailures = 0
 		mu.Unlock()
-		pollAndSync(gSettings)
+		pollAndSync(gs, true)
 	}
 	return 0
 }
@@ -1700,7 +1743,10 @@ func pcOnConfigAction(ptr, length uint32) int32 {
 		return 0
 	}
 	gs := parseGlobalMap(ev.Settings)
-	cat, online := pollAndSync(gs)
+	mu.Lock()
+	offlineFailures = 0
+	mu.Unlock()
+	cat, online := pollAndSync(gs, true)
 	if !online {
 		msg := fmt.Sprintf("Failed querying TownCrier at %s:%d", gs.Host, gs.Port)
 		saveInfoText(msg)
