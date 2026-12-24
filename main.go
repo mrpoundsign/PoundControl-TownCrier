@@ -11,15 +11,10 @@
 package main
 
 import (
-	"cmp"
 	"encoding/json"
 	"fmt"
-	"hash/fnv"
-	"html"
 	"maps"
-	"math"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,31 +45,57 @@ func pcRegisterActions(actionsPtr, actionsLen uint32) int32
 //go:wasmimport poundcontrol pc_set_dynamic_options
 func pcSetDynamicOptions(keyPtr, keyLen, optsPtr, optsLen uint32) int32
 
-const (
-	pluginUUID = "com.github.mrpoundsign.towncrier.wasm"
-
-	actMode      = "com.github.mrpoundsign.towncrier.wasm.mode"
-	actPanic     = "com.github.mrpoundsign.towncrier.wasm.panic"
-	actQueue     = "com.github.mrpoundsign.towncrier.wasm.queue"
-	actSpeak     = "com.github.mrpoundsign.towncrier.wasm.speak"
-	actVolume    = "com.github.mrpoundsign.towncrier.wasm.volume"
-	actBotAction = "com.github.mrpoundsign.towncrier.wasm.bot_action"
-	actDynamic   = "com.github.mrpoundsign.towncrier.wasm.action"
-
-	optKeyBotActions = "towncrier.botActions"
-
-	dynPluginPrefix = "com.github.mrpoundsign.towncrier.wasm.plugin."
-	dynBotPrefix    = "com.github.mrpoundsign.towncrier.wasm.bot."
-)
+const pluginUUID = "com.github.mrpoundsign.towncrier.wasm"
 
 // PluginVersion is overridden at build time via -ldflags "-X main.PluginVersion=...".
 var PluginVersion = "0.6.0"
 
-type slotInstance struct {
-	Context    string
-	Action     string
-	Controller string
-	Settings   map[string]any
+func (cs catalogState) clone() catalogState {
+	out := newCatalogState()
+	maps.Copy(out.targets, cs.targets)
+	maps.Copy(out.botByID, cs.botByID)
+	maps.Copy(out.botByName, cs.botByName)
+	maps.Copy(out.unifiedPlugins, cs.unifiedPlugins)
+	maps.Copy(out.pluginNames, cs.pluginNames)
+	for pid, m := range cs.pluginActionsByID {
+		cp := make(map[string]dynTarget, len(m))
+		maps.Copy(cp, m)
+		out.pluginActionsByID[pid] = cp
+	}
+	for pid, m := range cs.pluginActionsByName {
+		cp := make(map[string]dynTarget, len(m))
+		maps.Copy(cp, m)
+		out.pluginActionsByName[pid] = cp
+	}
+	return out
+}
+
+func pluginArgsFromSlotSettings(settings map[string]any) map[string]string {
+	out := make(map[string]string, len(settings))
+	for k, v := range settings {
+		cleanKey := strings.TrimSpace(k)
+		if cleanKey == "" || v == nil {
+			continue
+		}
+		out[cleanKey] = settingValueToString(v)
+	}
+	return out
+}
+
+func singleEncoderActionID(byID map[string]dynTarget) string {
+	found := ""
+	for _, t := range byID {
+		for _, c := range t.Controllers {
+			if strings.EqualFold(c, "Encoder") {
+				if found != "" {
+					return ""
+				}
+				found = t.ActionID
+				break
+			}
+		}
+	}
+	return found
 }
 
 type globalSettings struct {
@@ -118,94 +139,29 @@ type statusResponse struct {
 	} `json:"state"`
 }
 
-type externalActionVisual struct {
-	Title           string `json:"title,omitempty"`
-	Subtitle        string `json:"subtitle,omitempty"`
-	Color           string `json:"color,omitempty"`
-	BackgroundColor string `json:"background_color,omitempty"`
-	Image           string `json:"image,omitempty"`
-	State           int    `json:"state,omitempty"`
-	HasProgress     bool   `json:"has_progress,omitempty"`
-	ProgressPercent int    `json:"progress_percent,omitempty"`
-	FeedbackValue   string `json:"feedback_value,omitempty"`
-}
-
-type externalPluginAction struct {
-	PluginUUID     string                `json:"plugin_uuid"`
-	PluginName     string                `json:"plugin_name"`
-	ActionID       string                `json:"action_id"`
-	ActionName     string                `json:"action_name"`
-	Description    string                `json:"description,omitempty"`
-	Controllers    []string              `json:"controllers,omitempty"`
-	DefaultTitle   string                `json:"default_title,omitempty"`
-	DefaultColor   string                `json:"default_color,omitempty"`
-	DefaultImage   string                `json:"default_image,omitempty"`
-	HideTitle      bool                  `json:"hide_title,omitempty"`
-	SettingsSchema []map[string]any      `json:"settings_schema,omitempty"`
-	Visual         *externalActionVisual `json:"visual,omitempty"`
-}
-
-type externalBotAction struct {
-	ID           string                `json:"id"`
-	Name         string                `json:"name"`
-	Group        string                `json:"group,omitempty"`
-	Enabled      bool                  `json:"enabled"`
-	DefaultTitle string                `json:"default_title,omitempty"`
-	DefaultColor string                `json:"default_color,omitempty"`
-	DefaultImage string                `json:"default_image,omitempty"`
-	HideTitle    bool                  `json:"hide_title,omitempty"`
-	Visual       *externalActionVisual `json:"visual,omitempty"`
-}
-
-type selectOption struct {
-	Label string `json:"label"`
-	Value string `json:"value"`
-}
-
-type actionCatalog struct {
-	BotActions    []externalBotAction    `json:"bot_actions"`
-	PluginActions []externalPluginAction `json:"plugin_actions"`
-}
-
-type dynTarget struct {
-	UUID           string
-	Kind           string // "plugin" | "bot"
-	PluginUUID     string
-	ActionID       string
-	DisplayName    string
-	DefaultTitle   string
-	DefaultColor   string
-	DefaultImage   string
-	HideTitle      bool
-	Controllers    []string
-	SettingsSchema []map[string]any
-	Visual         *externalActionVisual
-}
-
 var (
 	allocMu     sync.Mutex
 	allocations = make(map[uint32][]byte)
 
 	pollMu sync.Mutex
 
-	mu               sync.Mutex
-	slots            = make(map[string]*slotInstance)
-	lastSlotPatch    = make(map[string]string)
-	dynTargets       = make(map[string]dynTarget)
-	botTargetsByID   = make(map[string]dynTarget)
-	botTargetsByName = make(map[string]dynTarget)
-	lastActionSig    string
-	lastBotOptsSig   string
-	botOptsSynced    bool
-	gSettings        globalSettings
-	gHydrated        bool
-	timerArmed       bool
-	currentPollMs    uint32
-	offlineFailures  int
-	onlinePollTicks  uint64
-	catalogSynced    bool
-	lastOnline       bool
-	lastStateRef     = &statusResponse{}
+	mu                sync.Mutex
+	slots             = make(map[string]*slotInstance)
+	lastSlotPatch     = make(map[string]string)
+	catState          = newCatalogState()
+	lastActionSig     string
+	lastBotOptsSig    string
+	botOptsSynced     bool
+	lastPluginOptsSig = make(map[string]string)
+	gSettings         globalSettings
+	gHydrated         bool
+	timerArmed        bool
+	currentPollMs     uint32
+	offlineFailures   int
+	onlinePollTicks   uint64
+	catalogSynced     bool
+	lastOnline        bool
+	lastStateRef      = &statusResponse{}
 )
 
 //go:wasmexport pc_alloc
@@ -397,105 +353,6 @@ func hasDynamicSlotLocked() bool {
 	return false
 }
 
-func svgDataURI(svg string) string {
-	encoded := url.PathEscape(strings.TrimSpace(svg))
-	encoded = strings.ReplaceAll(encoded, "+", "%2B")
-	return "data:image/svg+xml;utf8," + encoded
-}
-
-func truncateTileLabel(s string, maxRunes int) string {
-	s = strings.TrimSpace(s)
-	if maxRunes <= 0 || s == "" {
-		return ""
-	}
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
-		return s
-	}
-	if maxRunes <= 1 {
-		return "…"
-	}
-	return string(runes[:maxRunes-1]) + "…"
-}
-
-func renderTileSVG(bg, _, accent, iconSVG, title, subtitle string) string {
-	safeTitle := html.EscapeString(title)
-	safeSub := html.EscapeString(subtitle)
-	subElem := ""
-	if safeSub != "" {
-		subElem = fmt.Sprintf(`<text x="72" y="128" text-anchor="middle" font-family="Segoe UI,system-ui,sans-serif" font-size="13" font-weight="600" fill="#94A3B8">%s</text>`, safeSub)
-	}
-	svg := fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
-  <rect width="144" height="144" rx="14" ry="14" fill="%s"/>
-  %s
-  <text x="72" y="108" text-anchor="middle" font-family="Segoe UI,system-ui,sans-serif" font-size="15" font-weight="700" fill="%s">%s</text>
-  %s
-</svg>`, bg, iconSVG, accent, safeTitle, subElem)
-	return svgDataURI(svg)
-}
-
-func renderOfflineSVG(label string) string {
-	icon := `<circle cx="72" cy="48" r="20" fill="none" stroke="#52525B" stroke-width="4"/><line x1="58" y1="34" x2="86" y2="62" stroke="#52525B" stroke-width="4" stroke-linecap="round"/>`
-	return renderTileSVG("#18181B", "#3F3F46", "#A1A1AA", icon, truncateTileLabel(label, 14), "OFFLINE")
-}
-
-func renderModeSVG(mode, color string) string {
-	icon := fmt.Sprintf(`<path d="M40,28 H104 A8,8 0 0 1 112,36 V62 A8,8 0 0 1 104,70 H64 L48,82 V70 H40 A8,8 0 0 1 32,62 V36 A8,8 0 0 1 40,28 Z" fill="none" stroke="%s" stroke-width="4"/><circle cx="58" cy="49" r="4" fill="%s"/><circle cx="72" cy="49" r="4" fill="%s"/><circle cx="86" cy="49" r="4" fill="%s"/>`, color, color, color, color)
-	return renderTileSVG("#0F172A", color, "#F8FAFC", icon, "TTS MODE", mode)
-}
-
-func renderPanicSVG(panicked bool) string {
-	if panicked {
-		icon := `<path d="M72,22 L102,34 V56 C102,74 72,84 72,84 C72,84 42,74 42,56 V34 Z" fill="none" stroke="#EF4444" stroke-width="4"/><line x1="58" y1="42" x2="86" y2="68" stroke="#EF4444" stroke-width="4" stroke-linecap="round"/><line x1="86" y1="42" x2="58" y2="68" stroke="#EF4444" stroke-width="4" stroke-linecap="round"/>`
-		return renderTileSVG("#0F172A", "#EF4444", "#F8FAFC", icon, "PANIC", "MUTED")
-	}
-	icon := `<path d="M72,22 L102,34 V56 C102,74 72,84 72,84 C72,84 42,74 42,56 V34 Z" fill="none" stroke="#22C55E" stroke-width="4"/><polyline points="58,53 68,63 87,43" fill="none" stroke="#22C55E" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>`
-	return renderTileSVG("#0F172A", "#22C55E", "#F8FAFC", icon, "AUDIO", "SAFE")
-}
-
-func renderQueueSVG(sub, color string, paused bool) string {
-	var icon string
-	if paused {
-		icon = fmt.Sprintf(`<rect x="52" y="28" width="12" height="42" rx="3" fill="%s"/><rect x="80" y="28" width="12" height="42" rx="3" fill="%s"/>`, color, color)
-	} else {
-		icon = fmt.Sprintf(`<line x1="42" y1="34" x2="102" y2="34" stroke="%s" stroke-width="5" stroke-linecap="round"/><line x1="42" y1="50" x2="90" y2="50" stroke="%s" stroke-width="5" stroke-linecap="round"/><line x1="42" y1="66" x2="78" y2="66" stroke="%s" stroke-width="5" stroke-linecap="round"/>`, color, color, color)
-	}
-	return renderTileSVG("#0F172A", color, "#F8FAFC", icon, "QUEUE", sub)
-}
-
-func renderSpeakSVG(label string) string {
-	icon := `<polygon points="38,44 54,44 74,28 74,72 54,56 38,56" fill="#38BDF8"/><path d="M84,38 Q96,50 84,62" fill="none" stroke="#38BDF8" stroke-width="4" stroke-linecap="round"/><path d="M94,30 Q110,50 94,70" fill="none" stroke="#38BDF8" stroke-width="4" stroke-linecap="round"/>`
-	return renderTileSVG("#0F172A", "#38BDF8", "#F8FAFC", icon, "SPEAK", truncateTileLabel(label, 14))
-}
-
-func renderVolumeSVG(pct int) string {
-	pct = min(max(pct, 0), 100)
-	barW := max(int(math.Round(float64(pct)*0.96)), 4)
-	icon := fmt.Sprintf(`<polygon points="38,38 50,38 64,24 64,66 50,52 38,52" fill="#38BDF8"/><path d="M74,35 Q84,45 74,55" fill="none" stroke="#38BDF8" stroke-width="4" stroke-linecap="round"/><path d="M84,27 Q98,45 84,63" fill="none" stroke="#38BDF8" stroke-width="4" stroke-linecap="round"/><rect x="24" y="76" width="96" height="8" rx="4" fill="#1E293B"/><rect x="24" y="76" width="%d" height="8" rx="4" fill="#38BDF8"/>`, barW)
-	return renderTileSVG("#0F172A", "#38BDF8", "#F8FAFC", icon, "TTS VOL", fmt.Sprintf("%d%%", pct))
-}
-
-func renderBotActionSVG(name string, online bool) string {
-	if !online {
-		return renderOfflineSVG(name)
-	}
-	icon := `<path d="M62,67 L67,66 L70,76 C71.5,79 76.5,77.5 76,74 L73,64 L78,63 L81,75 C83,82 68,85 65,77 Z" fill="#CBD5E1"/>` +
-		`<polygon points="45,56 87,22 101,58 52,70" fill="#F8FAFC"/>` +
-		`<polygon points="50,66 97,48 101,58 52,70" fill="#CBD5E1"/>` +
-		`<polygon points="45,56 51,51 58,68 52,70" fill="#38BDF8"/>` +
-		`<path d="M39,59 C37,60 36,62.5 38,65 L41,71.5 C42,74 45,74.5 47,73.5 L50,72 L43,57 Z" fill="#38BDF8"/>` +
-		`<path d="M86,19 C82.5,19 83.3,28.4 87.6,39.6 C92.0,50.8 98.3,60 101.8,60 C105.2,60 104.4,50.8 100.1,39.6 C95.7,28.4 89.4,19 86,19 Z" fill="#0F172A" stroke="#38BDF8" stroke-width="3"/>`
-	return renderTileSVG("#0F172A", "#38BDF8", "#F8FAFC", icon, truncateTileLabel(name, 14), "")
-}
-
-func renderGenericDynamicSVG(title, sub, color string) string {
-	if color == "" {
-		color = "#34D399"
-	}
-	icon := fmt.Sprintf(`<polygon points="56,28 96,50 56,72" fill="%s"/>`, color)
-	return renderTileSVG("#0F172A", color, "#F8FAFC", icon, truncateTileLabel(title, 12), truncateTileLabel(sub, 14))
-}
-
 func updateVisualPatch(ctxID string, patch map[string]any) {
 	pBytes, _ := json.Marshal(patch)
 	_, hasFlash := patch["flash"]
@@ -571,7 +428,7 @@ func updateSlotVisual(s *slotInstance, online bool, title, subtitle, color, imag
 	updateVisualPatch(s.Context, patch)
 }
 
-func renderSlot(s *slotInstance, online bool, st *statusResponse, target *dynTarget) {
+func renderSlot(s *slotInstance, online bool, st *statusResponse, target *dynTarget, pluginDisplayName string) {
 	if s == nil {
 		return
 	}
@@ -691,7 +548,26 @@ func renderSlot(s *slotInstance, online bool, st *statusResponse, target *dynTar
 	default:
 		if target != nil {
 			renderDynamicTargetSlot(s, online, target)
-		} else if strings.HasPrefix(s.Action, dynPluginPrefix) || strings.HasPrefix(s.Action, dynBotPrefix) {
+			return
+		}
+		if pluginDisplayName != "" {
+			ref := strSetting(s.Settings, "actionId", "")
+			if !online {
+				lbl := ref
+				if lbl == "" {
+					lbl = pluginDisplayName
+				}
+				updateSlotVisual(s, false, lbl, "OFFLINE", "#3F3F46", renderOfflineSVG(lbl), "", nil)
+				return
+			}
+			if ref == "" {
+				updateSlotVisual(s, true, pluginDisplayName, "SELECT ACTION", "#34D399", renderGenericDynamicSVG(pluginDisplayName, "SELECT", "#34D399"), "", nil)
+				return
+			}
+			updateSlotVisual(s, true, pluginDisplayName, ref, "#34D399", renderGenericDynamicSVG(pluginDisplayName, ref, "#34D399"), "", nil)
+			return
+		}
+		if strings.HasPrefix(s.Action, dynPluginPrefix) || strings.HasPrefix(s.Action, dynBotPrefix) {
 			updateSlotVisual(s, false, "OFFLINE", "CONNECT", "#3F3F46", renderOfflineSVG("TownCrier"), "", nil)
 		}
 	}
@@ -815,17 +691,6 @@ func renderDynamicTargetSlot(s *slotInstance, online bool, target *dynTarget) {
 	updateVisualPatch(ctxID, patch)
 }
 
-func strSetting(m map[string]any, key, fallback string) string {
-	if m == nil {
-		return fallback
-	}
-	v, ok := m[key].(string)
-	if !ok || strings.TrimSpace(v) == "" {
-		return fallback
-	}
-	return strings.TrimSpace(v)
-}
-
 func numSetting(m map[string]any, key string, fallback float64) float64 {
 	if m == nil {
 		return fallback
@@ -841,173 +706,6 @@ func numSetting(m map[string]any, key string, fallback float64) float64 {
 	return fallback
 }
 
-func builtinGuestActions() []map[string]any {
-	return []map[string]any{
-		{
-			"uuid":         actMode,
-			"name":         "TTS Output Mode",
-			"category":     "TownCrier",
-			"tooltip":      "Cycle or set TownCrier TTS mode",
-			"defaultTitle": "TTS MODE",
-			"defaultColor": "#38BDF8",
-			"defaultImage": renderModeSVG("ALWAYS ON", "#38BDF8"),
-			"hideTitle":    true,
-			"controllers":  []string{"Keypad"},
-			"settingsSchema": []map[string]any{
-				{
-					"key":     "targetMode",
-					"label":   "Press Behavior",
-					"type":    "select",
-					"default": "cycle",
-					"options": []map[string]string{
-						{"label": "Cycle Mode", "value": "cycle"},
-						{"label": "Always On", "value": "always_on"},
-						{"label": "Auto-AFK", "value": "auto_afk"},
-						{"label": "Always Off", "value": "always_off"},
-					},
-				},
-			},
-		},
-		{
-			"uuid":         actPanic,
-			"name":         "Emergency Panic Mute",
-			"category":     "TownCrier",
-			"tooltip":      "Instantly mute or unmute TownCrier audio (<50ms)",
-			"defaultTitle": "AUDIO",
-			"defaultColor": "#22C55E",
-			"defaultImage": renderPanicSVG(false),
-			"hideTitle":    true,
-			"controllers":  []string{"Keypad"},
-			"settingsSchema": []map[string]any{
-				{
-					"key":     "operation",
-					"label":   "Operation",
-					"type":    "select",
-					"default": "toggle",
-					"options": []map[string]string{
-						{"label": "Toggle Mute / Unmute", "value": "toggle"},
-						{"label": "Force Mute", "value": "mute"},
-						{"label": "Force Unmute", "value": "unmute"},
-					},
-				},
-			},
-		},
-		{
-			"uuid":         actQueue,
-			"name":         "Speech Queue Control",
-			"category":     "TownCrier",
-			"tooltip":      "Pause, Resume, Skip, or Clear speech queue",
-			"defaultTitle": "QUEUE",
-			"defaultColor": "#38BDF8",
-			"defaultImage": renderQueueSVG("Q:0 LIVE", "#38BDF8", false),
-			"hideTitle":    true,
-			"controllers":  []string{"Keypad"},
-			"settingsSchema": []map[string]any{
-				{
-					"key":     "queueOperation",
-					"label":   "Queue Operation",
-					"type":    "select",
-					"default": "toggle_pause",
-					"options": []map[string]string{
-						{"label": "Toggle Pause / Resume", "value": "toggle_pause"},
-						{"label": "Skip Current", "value": "skip"},
-						{"label": "Clear Queue", "value": "clear"},
-					},
-				},
-			},
-		},
-		{
-			"uuid":         actSpeak,
-			"name":         "Custom TTS Announcement",
-			"category":     "TownCrier",
-			"tooltip":      "Speak a custom phrase through TownCrier TTS",
-			"defaultTitle": "SPEAK",
-			"defaultColor": "#38BDF8",
-			"defaultImage": renderSpeakSVG("SPEAK"),
-			"hideTitle":    true,
-			"controllers":  []string{"Keypad"},
-			"settingsSchema": []map[string]any{
-				{"key": "label", "label": "Button Label", "type": "text", "default": "SPEAK"},
-				{"key": "text", "label": "Phrase", "type": "text", "default": "Hello chat!"},
-				{"key": "voiceId", "label": "Voice ID (optional)", "type": "text"},
-				{"key": "speed", "label": "Speed (0.5 - 2.0)", "type": "number", "default": 1.0},
-			},
-		},
-		{
-			"uuid":         actVolume,
-			"name":         "TTS Master Volume",
-			"category":     "TownCrier",
-			"tooltip":      "Adjust TownCrier master volume via keypad or dial",
-			"defaultTitle": "VOLUME",
-			"defaultColor": "#38BDF8",
-			"defaultImage": renderVolumeSVG(80),
-			"hideTitle":    true,
-			"controllers":  []string{"Keypad", "Encoder"},
-			"settingsSchema": []map[string]any{
-				{"key": "step", "label": "Step % per Press/Tick", "type": "number", "default": 5},
-			},
-		},
-		{
-			"uuid":         actBotAction,
-			"name":         "Run Bot Action",
-			"category":     "TownCrier",
-			"tooltip":      "Trigger an exported TownCrier Bot Action with live Deck Visual feedback",
-			"defaultTitle": "BOT ACTION",
-			"defaultColor": "#38BDF8",
-			"defaultImage": renderBotActionSVG("BOT ACTION", true),
-			"hideTitle":    true,
-			"controllers":  []string{"Keypad"},
-			"settingsSchema": []map[string]any{
-				{
-					"key":         "actionId",
-					"label":       "Bot Action",
-					"type":        "select",
-					"section":     "General",
-					"optionsKey":  optKeyBotActions,
-					"placeholder": "Search or select an exported Bot Action",
-					"required":    true,
-					"help":        "Only Bot Actions marked 'Export to Deck' in TownCrier appear here.",
-				},
-				{
-					"key":         "argsJson",
-					"label":       "Optional JSON Args",
-					"type":        "multiline",
-					"section":     "Advanced",
-					"placeholder": `{"target": "chat"}`,
-					"help":        "Optional JSON object passed as template args to the Bot Action.",
-				},
-			},
-		},
-		{
-			"uuid":         actDynamic,
-			"name":         "Run Bot / Plugin Action",
-			"category":     "TownCrier",
-			"tooltip":      "Trigger any TownCrier Bot Action or Plugin Action manually by ID",
-			"defaultTitle": "PLUGIN",
-			"defaultColor": "#34D399",
-			"defaultImage": renderGenericDynamicSVG("PLUGIN", "CUSTOM", "#34D399"),
-			"hideTitle":    true,
-			"controllers":  []string{"Keypad"},
-			"settingsSchema": []map[string]any{
-				{
-					"key":     "targetType",
-					"label":   "Target Type",
-					"type":    "select",
-					"default": "plugin",
-					"options": []map[string]string{
-						{"label": "Plugin Action (e.g. CrowdDJ)", "value": "plugin"},
-						{"label": "TownCrier Bot Action", "value": "bot"},
-					},
-				},
-				{"key": "pluginUuid", "label": "Plugin UUID (for Plugin Action)", "type": "text", "default": "com.github.mrpoundsign.crowddj"},
-				{"key": "actionId", "label": "Action ID (or Bot Action Name)", "type": "text", "default": "play_pause"},
-				{"key": "label", "label": "Button Label", "type": "text", "default": "PLAY/PAUSE"},
-				{"key": "argsJson", "label": "Optional JSON Args", "type": "text", "placeholder": `{"volume":"60"}`},
-			},
-		},
-	}
-}
-
 //go:wasmexport pc_manifest
 func pcManifest() uint64 {
 	manifest := map[string]any{
@@ -1015,7 +713,7 @@ func pcManifest() uint64 {
 		"name":        "TownCrier & Plugins",
 		"version":     strings.TrimPrefix(strings.TrimSpace(PluginVersion), "v"),
 		"author":      "mrpoundsign",
-		"description": "Control TownCrier neural TTS, Panic Mute, Bot Actions, and installed Plugins (such as CrowdDJ) as first-class buttons & dials.",
+		"description": "Control TownCrier neural TTS, Panic Mute, Bot Actions, and installed Plugins (such as CrowdDJ, GoXLR, and SVGTuber) as unified actions & dials.",
 		"permissions": map[string]any{
 			"allowedHosts": []string{"127.0.0.1:8765", "localhost:8765"},
 		},
@@ -1024,7 +722,7 @@ func pcManifest() uint64 {
 			{"key": "port", "label": "Control API Port", "type": "number", "section": "General", "default": 8765},
 			{"key": "token", "label": "API Bearer Token", "type": "password", "section": "General", "placeholder": "Optional — only needed if Auth Token is set in TownCrier"},
 			{"key": "refreshActions", "label": "Discover Live Bot & Plugin Actions", "type": "button", "section": "General", "default": map[string]any{"label": "Refresh Actions from TownCrier"}},
-			{"key": "discoveredActions", "label": "Available Bot & Plugin Action IDs", "type": "info", "section": "General", "default": "Plugin Actions register automatically and exported Bot Actions populate the 'Run Bot Action' picker when connected."},
+			{"key": "discoveredActions", "label": "Available Bot & Plugin Action IDs", "type": "info", "section": "General", "default": "Each TownCrier plugin registers as one action with a searchable Action dropdown, and exported Bot Actions populate 'Run Bot Action' when connected."},
 		},
 		"actions": builtinGuestActions(),
 	}
@@ -1069,9 +767,10 @@ func pcHandleEvent(ptr, length uint32) int32 {
 		syncPollTimerLocked(nextPollIntervalMs(lastOnline, offlineFailures, len(slots)))
 		online := lastOnline
 		st := lastStateRef
-		targetPtr := resolveSlotTargetLocked(inst)
+		targetPtr := resolveSlotTargetInCatalog(inst, catState)
+		pluginName := pluginNameForActionLocked(inst.Action)
 		mu.Unlock()
-		renderSlot(inst, online, st, targetPtr)
+		renderSlot(inst, online, st, targetPtr, pluginName)
 		return 0
 
 	case "willDisappear":
@@ -1091,31 +790,14 @@ func pcHandleEvent(ptr, length uint32) int32 {
 	return 0
 }
 
-func pluginArgsFromSlotSettings(settings map[string]any) map[string]string {
-	if len(settings) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(settings))
-	for k, v := range settings {
-		cleanKey := strings.TrimSpace(k)
-		if cleanKey == "" || v == nil {
-			continue
+func pluginNameForActionLocked(actionUUID string) string {
+	if pid, ok := catState.unifiedPlugins[actionUUID]; ok {
+		if name := catState.pluginNames[pid]; name != "" {
+			return name
 		}
-		switch tv := v.(type) {
-		case string:
-			out[cleanKey] = tv
-		case bool:
-			out[cleanKey] = strconv.FormatBool(tv)
-		case float64:
-			out[cleanKey] = strconv.FormatFloat(tv, 'f', -1, 64)
-		default:
-			out[cleanKey] = fmt.Sprint(tv)
-		}
+		return pid
 	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+	return ""
 }
 
 func handleDialRotate(ev actionEvent, gs globalSettings) int32 {
@@ -1134,22 +816,55 @@ func handleDialRotate(ev actionEvent, gs globalSettings) int32 {
 	}
 
 	mu.Lock()
-	target, ok := dynTargets[ev.Action]
+	target, isLegacy := catState.targets[ev.Action]
+	pluginUUID, isUnified := catState.unifiedPlugins[ev.Action]
+	var resolvedActionID string
+	var args map[string]string
+	if isUnified {
+		actionRef := strSetting(ev.Settings, "actionId", "")
+		if t, ok := lookupPluginActionTarget(pluginUUID, actionRef, catState); ok {
+			resolvedActionID = t.ActionID
+		} else if actionRef != "" {
+			resolvedActionID = actionRef
+		} else {
+			resolvedActionID = singleEncoderActionID(catState.pluginActionsByID[pluginUUID])
+		}
+		args = extractUnifiedPluginArgs(resolvedActionID, ev.Settings)
+	}
 	mu.Unlock()
-	if !ok || target.Kind != "plugin" {
+
+	delta := float64(ev.Ticks) * 0.05
+	if isUnified {
+		if resolvedActionID == "" {
+			return 0
+		}
+		args["delta"] = fmt.Sprintf("%.2f", delta)
+		resp, err := doHTTP("POST", "/api/plugins/run", map[string]any{
+			"plugin_uuid": pluginUUID,
+			"action_id":   resolvedActionID,
+			"args":        args,
+		}, gs)
+		if err != nil || resp.Status < 200 || resp.Status >= 300 {
+			hostLog(fmt.Sprintf("Unified dial rotate %s (%s) failed: err=%v status=%d", ev.Action, resolvedActionID, err, resp.Status))
+			return -3
+		}
+		pollAndSync(gs, false)
 		return 0
 	}
 
-	delta := float64(ev.Ticks) * 0.05
-	args := pluginArgsFromSlotSettings(ev.Settings)
-	if args == nil {
-		args = make(map[string]string, 1)
+	if !isLegacy || target.Kind != "plugin" {
+		return 0
 	}
-	args["delta"] = fmt.Sprintf("%.2f", delta)
+
+	legacyArgs := pluginArgsFromSlotSettings(ev.Settings)
+	if legacyArgs == nil {
+		legacyArgs = make(map[string]string, 1)
+	}
+	legacyArgs["delta"] = fmt.Sprintf("%.2f", delta)
 	resp, err := doHTTP("POST", "/api/plugins/run", map[string]any{
 		"plugin_uuid": target.PluginUUID,
 		"action_id":   target.ActionID,
-		"args":        args,
+		"args":        legacyArgs,
 	}, gs)
 	if err != nil || resp.Status < 200 || resp.Status >= 300 {
 		hostLog(fmt.Sprintf("Dial rotate %s failed: err=%v status=%d", ev.Action, err, resp.Status))
@@ -1162,7 +877,7 @@ func handleDialRotate(ev actionEvent, gs globalSettings) int32 {
 func parseOptionalArgsJSON(rawArgs string) (map[string]string, error) {
 	trimmed := strings.TrimSpace(rawArgs)
 	if trimmed == "" {
-		return nil, nil
+		return map[string]string{}, nil
 	}
 	var parsed map[string]any
 	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
@@ -1175,62 +890,7 @@ func parseOptionalArgsJSON(rawArgs string) (map[string]string, error) {
 	return args, nil
 }
 
-func lookupBotTargetInMaps(ref string, byID, byName map[string]dynTarget) (dynTarget, bool) {
-	clean := strings.TrimSpace(ref)
-	if clean == "" {
-		return dynTarget{}, false
-	}
-	if t, ok := byID[clean]; ok {
-		return t, true
-	}
-	if t, ok := byName[strings.ToLower(clean)]; ok {
-		return t, true
-	}
-	return dynTarget{}, false
-}
-
-func resolveSlotTargetInMaps(s *slotInstance, targets, byID, byName map[string]dynTarget) *dynTarget {
-	if s == nil {
-		return nil
-	}
-	if t, ok := targets[s.Action]; ok {
-		tc := t
-		return &tc
-	}
-	switch {
-	case s.Action == actBotAction:
-		if t, ok := lookupBotTargetInMaps(strSetting(s.Settings, "actionId", ""), byID, byName); ok {
-			return &t
-		}
-	case s.Action == actDynamic && strings.EqualFold(strSetting(s.Settings, "targetType", "plugin"), "bot"):
-		if t, ok := lookupBotTargetInMaps(strSetting(s.Settings, "actionId", ""), byID, byName); ok {
-			return &t
-		}
-	default:
-		if after, ok := strings.CutPrefix(s.Action, dynBotPrefix); ok {
-			if t, ok := lookupBotTargetInMaps(after, byID, byName); ok {
-				return &t
-			}
-		}
-	}
-	return nil
-}
-
-func resolveSlotTargetLocked(s *slotInstance) *dynTarget {
-	return resolveSlotTargetInMaps(s, dynTargets, botTargetsByID, botTargetsByName)
-}
-
-func snapshotTargetsLocked() (map[string]dynTarget, map[string]dynTarget, map[string]dynTarget) {
-	tOut := make(map[string]dynTarget, len(dynTargets))
-	maps.Copy(tOut, dynTargets)
-	idOut := make(map[string]dynTarget, len(botTargetsByID))
-	maps.Copy(idOut, botTargetsByID)
-	nameOut := make(map[string]dynTarget, len(botTargetsByName))
-	maps.Copy(nameOut, botTargetsByName)
-	return tOut, idOut, nameOut
-}
-
-func pushBotDynamicOptions(opts []selectOption) {
+func pushDynamicOptions(key string, opts []selectOption) {
 	if opts == nil {
 		opts = []selectOption{}
 	}
@@ -1238,18 +898,52 @@ func pushBotDynamicOptions(opts []selectOption) {
 	if err != nil {
 		return
 	}
-	keyBytes := []byte(optKeyBotActions)
+	keyBytes := []byte(key)
 	kp, kl := bytesPtrLen(keyBytes)
 	op, ol := bytesPtrLen(optsBytes)
 	if rc := pcSetDynamicOptions(kp, kl, op, ol); rc != 0 {
-		hostLog(fmt.Sprintf("pc_set_dynamic_options(%s) returned %d", optKeyBotActions, rc))
+		hostLog(fmt.Sprintf("pc_set_dynamic_options(%s) returned %d", key, rc))
 	}
 }
 
 func handlePress(ev actionEvent, gs globalSettings) int32 {
 	mu.Lock()
-	target, isDynTarget := dynTargets[ev.Action]
+	pluginUUID, isUnified := catState.unifiedPlugins[ev.Action]
+	var unifiedActionID string
+	if isUnified {
+		actionRef := strSetting(ev.Settings, "actionId", "")
+		if t, ok := lookupPluginActionTarget(pluginUUID, actionRef, catState); ok {
+			unifiedActionID = t.ActionID
+		} else {
+			unifiedActionID = actionRef
+		}
+	}
+	target, isDynTarget := catState.targets[ev.Action]
 	mu.Unlock()
+
+	if isUnified {
+		if unifiedActionID == "" {
+			updateSlotVisual(&slotInstance{Context: ev.Context, Action: ev.Action, Controller: ev.Controller}, true, "MISSING", "SET ACTION", "#EF4444", renderGenericDynamicSVG("MISSING", "SET ACTION", "#EF4444"), "alert", nil)
+			return -4
+		}
+		args := extractUnifiedPluginArgs(unifiedActionID, ev.Settings)
+		if ev.Event == "dialPress" {
+			args["mute_toggle"] = "true"
+		}
+		resp, err := doHTTP("POST", "/api/plugins/run", map[string]any{
+			"plugin_uuid": pluginUUID,
+			"action_id":   unifiedActionID,
+			"args":        args,
+		}, gs)
+		if err != nil || resp.Status < 200 || resp.Status >= 300 {
+			hostLog(fmt.Sprintf("Unified plugin action %s (%s) failed: err=%v status=%d body=%s", ev.Action, unifiedActionID, err, resp.Status, resp.Body))
+			updateVisualPatch(ev.Context, map[string]any{"flash": "alert"})
+			return -6
+		}
+		pollAndSync(gs, false)
+		return 0
+	}
+
 	if isDynTarget {
 		var (
 			path string
@@ -1354,7 +1048,7 @@ func handlePress(ev actionEvent, gs globalSettings) int32 {
 		}
 		actionID := actionRef
 		mu.Lock()
-		if matched, ok := lookupBotTargetInMaps(actionRef, botTargetsByID, botTargetsByName); ok && matched.ActionID != "" {
+		if matched, ok := lookupBotTargetInMaps(actionRef, catState.botByID, catState.botByName); ok && matched.ActionID != "" {
 			actionID = matched.ActionID
 		}
 		mu.Unlock()
@@ -1374,7 +1068,7 @@ func handlePress(ev actionEvent, gs globalSettings) int32 {
 		}
 		if tType == "bot" {
 			mu.Lock()
-			if matched, ok := lookupBotTargetInMaps(actionID, botTargetsByID, botTargetsByName); ok && matched.ActionID != "" {
+			if matched, ok := lookupBotTargetInMaps(actionID, catState.botByID, catState.botByName); ok && matched.ActionID != "" {
 				actionID = matched.ActionID
 			}
 			mu.Unlock()
@@ -1422,180 +1116,22 @@ func applyStatusAndRefresh(body string, gs globalSettings) {
 		for _, s := range slots {
 			list = append(list, s)
 		}
-		targetsCopy, byIDCopy, byNameCopy := snapshotTargetsLocked()
+		csCopy := catState.clone()
 		mu.Unlock()
 		for _, s := range list {
-			tp := resolveSlotTargetInMaps(s, targetsCopy, byIDCopy, byNameCopy)
-			renderSlot(s, true, &sr, tp)
+			tp := resolveSlotTargetInCatalog(s, csCopy)
+			var pName string
+			if pid, ok := csCopy.unifiedPlugins[s.Action]; ok {
+				pName = csCopy.pluginNames[pid]
+				if pName == "" {
+					pName = pid
+				}
+			}
+			renderSlot(s, true, &sr, tp, pName)
 		}
 		return
 	}
 	pollAndSync(gs, false)
-}
-
-func hashString64(s string) string {
-	if s == "" {
-		return "0"
-	}
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(s))
-	return strconv.FormatUint(h.Sum64(), 16)
-}
-
-func buildDynamicCatalogEntries(cat actionCatalog) ([]map[string]any, map[string]dynTarget, string, map[string]dynTarget, map[string]dynTarget, []selectOption, string) {
-	allActions := builtinGuestActions()
-	targets := make(map[string]dynTarget, len(cat.PluginActions))
-	var sigParts []string
-
-	plugins := slices.Clone(cat.PluginActions)
-	slices.SortFunc(plugins, func(a, b externalPluginAction) int {
-		if c := cmp.Compare(strings.ToLower(a.PluginName), strings.ToLower(b.PluginName)); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.PluginUUID+"."+a.ActionID, b.PluginUUID+"."+b.ActionID)
-	})
-
-	for _, pa := range plugins {
-		if strings.TrimSpace(pa.PluginUUID) == "" || strings.TrimSpace(pa.ActionID) == "" {
-			continue
-		}
-		uuid := dynPluginPrefix + pa.PluginUUID + "." + pa.ActionID
-		pName := strings.TrimSpace(pa.PluginName)
-		if pName == "" {
-			pName = pa.PluginUUID
-		}
-		aName := strings.TrimSpace(pa.ActionName)
-		if aName == "" {
-			aName = pa.ActionID
-		}
-		fullName := pName + ": " + aName
-
-		ctrls := pa.Controllers
-		if len(ctrls) == 0 {
-			ctrls = []string{"Keypad"}
-		}
-		defTitle := strings.TrimSpace(pa.DefaultTitle)
-		if defTitle == "" {
-			defTitle = aName
-		}
-		defColor := strings.TrimSpace(pa.DefaultColor)
-		if defColor == "" {
-			defColor = "#34D399"
-		}
-		defImg := strings.TrimSpace(pa.DefaultImage)
-		if defImg == "" {
-			defImg = renderGenericDynamicSVG(pa.ActionID, defTitle, defColor)
-		}
-		hideTitle := pa.HideTitle || strings.HasPrefix(defImg, "data:image/")
-		tooltip := strings.TrimSpace(pa.Description)
-		if tooltip == "" {
-			tooltip = fullName
-		}
-
-		entry := map[string]any{
-			"uuid":         uuid,
-			"name":         fullName,
-			"category":     "TownCrier",
-			"tooltip":      tooltip,
-			"defaultTitle": defTitle,
-			"defaultColor": defColor,
-			"defaultImage": defImg,
-			"hideTitle":    hideTitle,
-			"controllers":  ctrls,
-		}
-		schemaHash := "0"
-		if len(pa.SettingsSchema) > 0 {
-			entry["settingsSchema"] = pa.SettingsSchema
-			if rawSchema, mErr := json.Marshal(pa.SettingsSchema); mErr == nil {
-				schemaHash = hashString64(string(rawSchema))
-			}
-		}
-		allActions = append(allActions, entry)
-		targets[uuid] = dynTarget{
-			UUID:           uuid,
-			Kind:           "plugin",
-			PluginUUID:     pa.PluginUUID,
-			ActionID:       pa.ActionID,
-			DisplayName:    fullName,
-			DefaultTitle:   defTitle,
-			DefaultColor:   defColor,
-			DefaultImage:   defImg,
-			HideTitle:      hideTitle,
-			Controllers:    ctrls,
-			SettingsSchema: pa.SettingsSchema,
-			Visual:         pa.Visual,
-		}
-		sigParts = append(sigParts, fmt.Sprintf("%s|%s|%s|%v|%s", uuid, fullName, strings.Join(ctrls, ","), hideTitle, schemaHash))
-	}
-
-	bots := slices.Clone(cat.BotActions)
-	slices.SortFunc(bots, func(a, b externalBotAction) int {
-		if c := cmp.Compare(strings.ToLower(strings.TrimSpace(a.Group)), strings.ToLower(strings.TrimSpace(b.Group))); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.ID, b.ID)
-	})
-
-	botByID := make(map[string]dynTarget, len(bots))
-	botByName := make(map[string]dynTarget, len(bots)*2)
-	botOpts := make([]selectOption, 0, len(bots))
-	var optSigParts []string
-
-	for _, ba := range bots {
-		if !ba.Enabled || strings.TrimSpace(ba.ID) == "" {
-			continue
-		}
-		bName := strings.TrimSpace(ba.Name)
-		if bName == "" {
-			bName = ba.ID
-		}
-		grp := strings.TrimSpace(ba.Group)
-		optLabel := bName
-		if grp != "" {
-			optLabel = grp + " / " + bName
-		}
-		defTitle := strings.TrimSpace(ba.DefaultTitle)
-		if defTitle == "" {
-			defTitle = bName
-		}
-		defColor := strings.TrimSpace(ba.DefaultColor)
-		if defColor == "" {
-			defColor = "#38BDF8"
-		}
-		defImg := strings.TrimSpace(ba.DefaultImage)
-		if defImg == "" {
-			defImg = renderBotActionSVG(defTitle, true)
-		}
-		hideTitle := ba.HideTitle || strings.HasPrefix(defImg, "data:image/")
-
-		dt := dynTarget{
-			UUID:         dynBotPrefix + ba.ID,
-			Kind:         "bot",
-			ActionID:     ba.ID,
-			DisplayName:  optLabel,
-			DefaultTitle: defTitle,
-			DefaultColor: defColor,
-			DefaultImage: defImg,
-			HideTitle:    hideTitle,
-			Controllers:  []string{"Keypad"},
-			Visual:       ba.Visual,
-		}
-		botByID[ba.ID] = dt
-		botByName[strings.ToLower(bName)] = dt
-		if grp != "" {
-			botByName[strings.ToLower(optLabel)] = dt
-		}
-		botOpts = append(botOpts, selectOption{
-			Label: optLabel,
-			Value: ba.ID,
-		})
-		optSigParts = append(optSigParts, fmt.Sprintf("%s|%s", ba.ID, optLabel))
-	}
-
-	return allActions, targets, strings.Join(sigParts, ";"), botByID, botByName, botOpts, strings.Join(optSigParts, ";")
 }
 
 func pollAndSync(gs globalSettings, forceActions bool) (actionCatalog, bool) {
@@ -1618,10 +1154,11 @@ func pollAndSync(gs globalSettings, forceActions bool) (actionCatalog, bool) {
 	}
 
 	var (
-		wantActions     bool
-		registerPayload []byte
-		botOptsToPush   []selectOption
-		pushOpts        bool
+		wantActions      bool
+		registerPayload  []byte
+		botOptsToPush    []selectOption
+		pushBotOpts      bool
+		pluginOptsToPush map[string][]selectOption
 	)
 	if online {
 		mu.Lock()
@@ -1642,25 +1179,41 @@ func pollAndSync(gs globalSettings, forceActions bool) (actionCatalog, bool) {
 	}
 
 	if hasCat {
-		allActions, newTargets, sig, newBotID, newBotName, botOpts, botOptsSig := buildDynamicCatalogEntries(cat)
+		built := buildDynamicCatalogEntries(cat)
 		mu.Lock()
 		catalogSynced = true
-		changed := sig != lastActionSig
+		changed := built.sig != lastActionSig
 		if changed {
-			lastActionSig = sig
+			lastActionSig = built.sig
 		}
-		dynTargets = newTargets
-		botTargetsByID = newBotID
-		botTargetsByName = newBotName
-		if !botOptsSynced || botOptsSig != lastBotOptsSig {
-			lastBotOptsSig = botOptsSig
+		catState = built.state
+		if !botOptsSynced || built.botOptsSig != lastBotOptsSig {
+			lastBotOptsSig = built.botOptsSig
 			botOptsSynced = true
-			botOptsToPush = botOpts
-			pushOpts = true
+			botOptsToPush = built.botOpts
+			pushBotOpts = true
 		}
+		for optKey, optSig := range built.pluginOptsSig {
+			if prev, ok := lastPluginOptsSig[optKey]; !ok || prev != optSig {
+				if pluginOptsToPush == nil {
+					pluginOptsToPush = make(map[string][]selectOption)
+				}
+				pluginOptsToPush[optKey] = built.pluginOpts[optKey]
+			}
+		}
+		for oldKey := range lastPluginOptsSig {
+			if _, still := built.pluginOptsSig[oldKey]; !still {
+				if pluginOptsToPush == nil {
+					pluginOptsToPush = make(map[string][]selectOption)
+				}
+				pluginOptsToPush[oldKey] = []selectOption{}
+			}
+		}
+		lastPluginOptsSig = make(map[string]string, len(built.pluginOptsSig))
+		maps.Copy(lastPluginOptsSig, built.pluginOptsSig)
 		mu.Unlock()
 		if changed {
-			registerPayload, _ = json.Marshal(allActions)
+			registerPayload, _ = json.Marshal(built.allActions)
 		}
 	}
 
@@ -1670,8 +1223,11 @@ func pollAndSync(gs globalSettings, forceActions bool) (actionCatalog, bool) {
 			hostLog(fmt.Sprintf("pc_register_actions returned %d", rc))
 		}
 	}
-	if pushOpts {
-		pushBotDynamicOptions(botOptsToPush)
+	if pushBotOpts {
+		pushDynamicOptions(optKeyBotActions, botOptsToPush)
+	}
+	for optKey, opts := range pluginOptsToPush {
+		pushDynamicOptions(optKey, opts)
 	}
 
 	mu.Lock()
@@ -1692,12 +1248,19 @@ func pollAndSync(gs globalSettings, forceActions bool) (actionCatalog, bool) {
 	for _, s := range slots {
 		list = append(list, s)
 	}
-	targetsCopy, byIDCopy, byNameCopy := snapshotTargetsLocked()
+	csCopy := catState.clone()
 	mu.Unlock()
 
 	for _, s := range list {
-		tp := resolveSlotTargetInMaps(s, targetsCopy, byIDCopy, byNameCopy)
-		renderSlot(s, online, curState, tp)
+		tp := resolveSlotTargetInCatalog(s, csCopy)
+		var pName string
+		if pid, ok := csCopy.unifiedPlugins[s.Action]; ok {
+			pName = csCopy.pluginNames[pid]
+			if pName == "" {
+				pName = pid
+			}
+		}
+		renderSlot(s, online, curState, tp, pName)
 	}
 
 	return cat, online
@@ -1768,7 +1331,7 @@ func pcOnConfigAction(ptr, length uint32) int32 {
 	if len(lines) == 0 {
 		saveInfoText("Connected cleanly to TownCrier! No Plugin actions or exported Bot Actions are currently active.")
 	} else {
-		saveInfoText("Available Plugin Actions & exported Bot Actions (selectable in 'Run Bot Action'):\n" + strings.Join(lines, "\n"))
+		saveInfoText("Available Plugin Actions & exported Bot Actions (selectable inside each plugin action or 'Run Bot Action'):\n" + strings.Join(lines, "\n"))
 	}
 	return 0
 }
